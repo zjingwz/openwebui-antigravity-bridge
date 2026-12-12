@@ -1,0 +1,746 @@
+"""
+title: Antigravity CLI (Streaming)
+id: antigravity_cli_pipe
+description: Async streaming Open WebUI Pipe for Antigravity CLI (`agy`) with real-time token streaming, collapsible native tool workflow cards, live status updates, and zero UI event-loop blocking.
+version: 2.0.0
+license: MIT
+"""
+
+import asyncio
+import json
+import os
+import time
+import uuid
+
+import httpx
+from pydantic import BaseModel, Field
+from starlette.responses import StreamingResponse
+
+TOOL_LABELS_ZH = {
+    "run_command": "执行命令",
+    "read_file": "读取文件",
+    "edit_file": "修改文件",
+    "write_file": "写入文件",
+    "write_to_file": "写入文件",
+    "search_web": "联网搜索",
+    "grep_search": "搜索代码",
+    "find_by_name": "查找文件",
+    "list_dir": "列出目录",
+    "call_mcp_tool": "调用 MCP 工具",
+    "invoke_subagent": "调度子代理",
+    "define_subagent": "定义子代理",
+    "manage_subagents": "管理子代理",
+    "send_message": "发送代理消息",
+    "manage_task": "管理后台任务",
+    "update_steps": "更新任务进度",
+    "run_workflow": "执行工作流",
+    "schedule": "设置定时任务",
+    "ask_question": "请求确认",
+}
+
+TOOL_LABELS_EN = {
+    "run_command": "Running command",
+    "read_file": "Reading file",
+    "edit_file": "Editing file",
+    "write_file": "Writing file",
+    "write_to_file": "Writing file",
+    "search_web": "Searching web",
+    "grep_search": "Searching code",
+    "find_by_name": "Finding files",
+    "list_dir": "Listing directory",
+    "call_mcp_tool": "Calling MCP tool",
+    "invoke_subagent": "Invoking subagent",
+    "define_subagent": "Defining subagent",
+    "manage_subagents": "Managing subagents",
+    "send_message": "Sending agent message",
+    "manage_task": "Managing background task",
+    "update_steps": "Updating progress",
+    "run_workflow": "Running workflow",
+    "schedule": "Scheduling task",
+    "ask_question": "Asking question",
+}
+
+
+def _truncate(text: str, limit: int, lang: str = "zh") -> str:
+    if not text or len(text) <= limit:
+        return text
+    suffix = f"\n...（已截断，共 {len(text)} 字符）" if lang == "zh" else f"\n... (truncated, {len(text)} chars total)"
+    return text[:limit] + suffix
+
+
+def _compact_params(params: dict, lang: str = "zh") -> dict:
+    if not isinstance(params, dict):
+        return {}
+    out = {}
+    for k, v in params.items():
+        if isinstance(v, str) and len(v) > 1200:
+            out[k] = _truncate(v, 1200, lang)
+        elif isinstance(v, list) and len(v) > 30:
+            out[k] = v[:30] + [f"... (+{len(v) - 30} items)"]
+        else:
+            out[k] = v
+    return out
+
+
+def _describe_tool(tool_name: str, params: dict, lang: str = "zh") -> str:
+    labels = TOOL_LABELS_ZH if lang == "zh" else TOOL_LABELS_EN
+    label = labels.get(tool_name, tool_name or ("执行工具" if lang == "zh" else "Running tool"))
+    sep = "：" if lang == "zh" else ": "
+    if not isinstance(params, dict):
+        return f"正在{label}..." if lang == "zh" else f"{label}..."
+
+    if tool_name == "run_command":
+        summary = params.get("toolSummary") or ""
+        cmd = (params.get("CommandLine") or "").strip().splitlines()[0] if params.get("CommandLine") else ""
+        detail = summary or cmd
+        return f"{label}{sep}{_truncate(detail, 60, lang)}" if detail else f"{label}..."
+
+    if tool_name in ("read_file", "edit_file", "write_file", "write_to_file"):
+        path = params.get("Path") or params.get("TargetFile") or ""
+        name = os.path.basename(path) if path else ""
+        return f"{label}{sep}{name}" if name else f"{label}..."
+
+    if tool_name == "call_mcp_tool":
+        srv = params.get("ServerName") or ""
+        tn = params.get("ToolName") or ""
+        target = f"{srv}/{tn}".strip("/")
+        return f"{label}{sep}{target}" if target else f"{label}..."
+
+    if tool_name == "search_web":
+        q = params.get("query") or ""
+        return f"{label}{sep}{_truncate(q, 50, lang)}" if q else f"{label}..."
+
+    if tool_name == "invoke_subagent":
+        role = params.get("Role") or params.get("TypeName") or ""
+        return f"{label}{sep}{role}" if role else f"{label}..."
+
+    if tool_name == "update_steps":
+        steps = params.get("steps") or []
+        if isinstance(steps, list) and steps:
+            done = sum(1 for s in steps if isinstance(s, dict) and s.get("status") == "done")
+            cur = next(
+                (s.get("title") for s in steps if isinstance(s, dict) and s.get("status") == "in_progress"),
+                "",
+            )
+            prefix = f"进度 {done}/{len(steps)}" if lang == "zh" else f"Progress {done}/{len(steps)}"
+            return f"{prefix}{sep}{cur}" if cur else prefix
+
+    return f"正在{label}..." if lang == "zh" else f"{label}..."
+
+
+def _format_tool_output(tool_name: str, params: dict, output, error_obj, duration, lang: str = "zh") -> str:
+    parts = []
+    if tool_name == "update_steps" and isinstance(params, dict) and isinstance(params.get("steps"), list):
+        icons = {"done": "✅", "in_progress": "🔄", "pending": "⏳", "skipped": "⏭️", "failed": "❌"}
+        lines = [
+            f"{icons.get(s.get('status', ''), '•')} {s.get('title', '')}"
+            for s in params["steps"]
+            if isinstance(s, dict)
+        ]
+        if lines:
+            parts.append("\n".join(lines))
+
+    if error_obj:
+        if isinstance(error_obj, dict):
+            et = error_obj.get("type") or "error"
+            em = error_obj.get("message") or json.dumps(error_obj, ensure_ascii=False)
+            parts.append(f"❌ {et}: {em}")
+        else:
+            parts.append(f"❌ {error_obj}")
+
+    if output is not None:
+        out_s = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+        out_s = out_s.strip()
+        if out_s and not (tool_name == "update_steps" and out_s == "OK"):
+            parts.append(_truncate(out_s, 3500, lang))
+
+    if not parts:
+        if duration is not None:
+            parts.append(f"已完成（{duration:.2f}s）" if lang == "zh" else f"Done ({duration:.2f}s)")
+        else:
+            parts.append("已完成" if lang == "zh" else "Done")
+    elif duration is not None and duration >= 0.5:
+        parts.append(f"\n（耗时 {duration:.1f}s）" if lang == "zh" else f"\n(took {duration:.1f}s)")
+
+    return "\n".join(parts)
+
+
+class Pipe:
+    class Valves(BaseModel):
+        base_url: str = Field(
+            default="http://host.docker.internal:8771",
+            description="URL of the openwebui-antigravity-bridge service",
+        )
+        api_key: str = Field(
+            default="",
+            description="Bearer token matching AGY_BRIDGE_TOKEN on the bridge",
+        )
+        models: str = Field(
+            default="gemini-4-hydrogen,gemini-4-neon",
+            description="Comma-separated list of Antigravity CLI model IDs to expose",
+        )
+        timeout: int = Field(
+            default=1380,
+            description="Total per-turn timeout in seconds (default 23 minutes)",
+        )
+        show_workflow: bool = Field(
+            default=True,
+            description="Show collapsible native tool-call workflow cards in chat",
+        )
+        ui_language: str = Field(
+            default="zh",
+            description="Status bar language: 'zh' or 'en'",
+        )
+
+    def __init__(self):
+        self.type = "pipe"
+        self.id = "antigravity_cli_pipe"
+        self.name = "Antigravity"
+        self.valves = self.Valves()
+
+    def _model_list(self) -> list[str]:
+        items = [m.strip() for m in (self.valves.models or "").split(",") if m.strip()]
+        return items or ["gemini-4-hydrogen", "gemini-4-neon"]
+
+    def pipes(self):
+        return [{"id": m, "name": f" {m}"} for m in self._model_list()]
+
+    @staticmethod
+    def _user_text(messages) -> str:
+        for m in reversed(messages or []):
+            if m.get("role") != "user":
+                continue
+            c = m.get("content")
+            if isinstance(c, str):
+                return c
+            if isinstance(c, list):
+                return "".join(p.get("text", "") for p in c if isinstance(p, dict))
+        return ""
+
+    def _resolve_model(self, raw_model: str) -> str:
+        allowed = self._model_list()
+        if raw_model in allowed:
+            return raw_model
+        if "." in raw_model:
+            suffix = raw_model.split(".", 1)[1]
+            if suffix in allowed:
+                return suffix
+        for candidate in allowed:
+            if candidate in raw_model:
+                return candidate
+        return allowed[0]
+
+    def _headers(self, accept_sse: bool = False) -> dict:
+        h = {}
+        if self.valves.api_key:
+            h["Authorization"] = f"Bearer {self.valves.api_key}"
+        if accept_sse:
+            h["Accept"] = "text/event-stream"
+        return h
+
+    async def pipe(
+        self,
+        body: dict,
+        __metadata__: dict = None,
+        __event_emitter__=None,
+        __task__=None,
+    ):
+        body = body or {}
+        meta = body.get("metadata") or {}
+        chat_id = str(
+            (__metadata__ or {}).get("chat_id")
+            or meta.get("chat_id")
+            or meta.get("chatId")
+            or ""
+        )
+
+        # Skip Open WebUI background tasks (title/tag/follow-up generation)
+        if __task__:
+            return ""
+        text = self._user_text(body.get("messages"))
+        if text.lstrip().startswith("### Task:"):
+            return ""
+        if not text.strip():
+            return "（没有收到用户消息）" if self.valves.ui_language == "zh" else "(Empty user message)"
+
+        model = self._resolve_model(str(body.get("model") or ""))
+        payload = {"prompt": text, "model": model, "chat_id": chat_id}
+
+        if not body.get("stream", False):
+            return await self._call_non_stream(payload)
+
+        return StreamingResponse(
+            self._stream_responses_api(payload, __event_emitter__),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def _call_non_stream(self, payload: dict) -> str:
+        url = self.valves.base_url.rstrip("/") + "/chat"
+        timeout = httpx.Timeout(connect=15.0, read=float(self.valves.timeout), write=30.0, pool=15.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.post(url, json=payload, headers=self._headers())
+                data = r.json()
+        except Exception as e:  # noqa: BLE001
+            return f"⚠️ Bridge unreachable: {type(e).__name__}: {e}"
+
+        if data.get("ok"):
+            return data.get("response") or "(No text returned)"
+        if data.get("busy"):
+            return "⏳ " + (data.get("error") or "Antigravity is busy, please retry later.")
+        return "⚠️ " + (data.get("error") or "Antigravity call failed.")
+
+    async def _stream_responses_api(self, payload: dict, event_emitter):
+        lang = "en" if (self.valves.ui_language or "").lower().startswith("en") else "zh"
+        t = (lambda zh, en: en if lang == "en" else zh)
+
+        base = self.valves.base_url.rstrip("/")
+        stream_url = base + "/chat/stream"
+        headers = self._headers(accept_sse=True)
+        # Bridge emits heartbeats every 5s, so read=120s detects dead sockets without killing long runs
+        http_timeout = httpx.Timeout(connect=15.0, read=120.0, write=30.0, pool=15.0)
+        started = time.monotonic()
+        max_total = float(self.valves.timeout)
+        show_wf = bool(self.valves.show_workflow)
+
+        output_index = 0
+        active_msg_idx = None
+        active_msg_id = None
+        active_msg_text = ""
+        open_tools = {}
+        streamed_any_text = False
+        tool_count = 0
+        last_status = ""
+        last_step_desc = ""
+
+        def sse(obj: dict) -> str:
+            return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+        async def emit_status(desc: str, done: bool = False):
+            nonlocal last_status
+            if not event_emitter:
+                return
+            if not done and desc == last_status:
+                return
+            last_status = desc
+            try:
+                await event_emitter(
+                    {"type": "status", "data": {"description": desc, "done": done, "hidden": False}}
+                )
+            except Exception:
+                pass
+
+        def close_active_message() -> list[str]:
+            nonlocal active_msg_idx, active_msg_id, active_msg_text
+            if active_msg_idx is None:
+                return []
+            ev = sse(
+                {
+                    "type": "response.output_item.done",
+                    "output_index": active_msg_idx,
+                    "item": {
+                        "type": "message",
+                        "id": active_msg_id,
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": active_msg_text}],
+                    },
+                }
+            )
+            active_msg_idx = None
+            active_msg_id = None
+            active_msg_text = ""
+            return [ev]
+
+        def emit_text(delta: str) -> list[str]:
+            nonlocal output_index, active_msg_idx, active_msg_id, active_msg_text, streamed_any_text
+            if not delta:
+                return []
+            chunks = []
+            if active_msg_idx is None:
+                active_msg_idx = output_index
+                output_index += 1
+                active_msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+                active_msg_text = ""
+                chunks.append(
+                    sse(
+                        {
+                            "type": "response.output_item.added",
+                            "output_index": active_msg_idx,
+                            "item": {
+                                "type": "message",
+                                "id": active_msg_id,
+                                "role": "assistant",
+                                "status": "in_progress",
+                                "content": [{"type": "output_text", "text": ""}],
+                            },
+                        }
+                    )
+                )
+            active_msg_text += delta
+            streamed_any_text = True
+            chunks.append(
+                sse(
+                    {
+                        "type": "response.output_text.delta",
+                        "item_id": active_msg_id,
+                        "output_index": active_msg_idx,
+                        "content_index": 0,
+                        "delta": delta,
+                    }
+                )
+            )
+            return chunks
+
+        def start_tool_card(step_key, tool_name: str, params: dict) -> list[str]:
+            nonlocal output_index
+            if not show_wf or step_key in open_tools:
+                return []
+            chunks = close_active_message()
+            call_id = f"fc_{uuid.uuid4().hex[:12]}"
+            fc_idx = output_index
+            output_index += 1
+            args_str = json.dumps(_compact_params(params, lang), ensure_ascii=False)
+            open_tools[step_key] = {
+                "call_id": call_id,
+                "fc_idx": fc_idx,
+                "name": tool_name or "tool",
+                "args_str": args_str,
+            }
+            chunks.append(
+                sse(
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": fc_idx,
+                        "item": {
+                            "type": "function_call",
+                            "id": call_id,
+                            "call_id": call_id,
+                            "name": tool_name or "tool",
+                            "arguments": args_str,
+                            "status": "in_progress",
+                        },
+                    }
+                )
+            )
+            return chunks
+
+        def finish_tool_card(step_key, tool_name: str, params: dict, output_val, error_obj, duration) -> list[str]:
+            nonlocal output_index, tool_count
+            tool_count += 1
+            if not show_wf:
+                return []
+            chunks = []
+            if step_key not in open_tools:
+                chunks.extend(start_tool_card(step_key, tool_name, params))
+            info = open_tools.pop(step_key, None)
+            if not info:
+                return chunks
+
+            args_str = info["args_str"]
+            if params and args_str == "{}":
+                args_str = json.dumps(_compact_params(params, lang), ensure_ascii=False)
+
+            chunks.append(
+                sse(
+                    {
+                        "type": "response.output_item.done",
+                        "output_index": info["fc_idx"],
+                        "item": {
+                            "type": "function_call",
+                            "id": info["call_id"],
+                            "call_id": info["call_id"],
+                            "name": info["name"],
+                            "arguments": args_str,
+                            "status": "completed",
+                        },
+                    }
+                )
+            )
+
+            out_text = _format_tool_output(info["name"], params, output_val, error_obj, duration, lang)
+            fco_idx = output_index
+            output_index += 1
+            fco_id = f"fco_{uuid.uuid4().hex[:12]}"
+            fco_status = "failed" if error_obj else "completed"
+            fco_item = {
+                "type": "function_call_output",
+                "id": fco_id,
+                "call_id": info["call_id"],
+                "output": [{"type": "input_text", "text": out_text}],
+                "status": fco_status,
+            }
+            chunks.append(sse({"type": "response.output_item.added", "output_index": fco_idx, "item": fco_item}))
+            chunks.append(sse({"type": "response.output_item.done", "output_index": fco_idx, "item": fco_item}))
+            return chunks
+
+        def flush_open_tools(reason: str) -> list[str]:
+            nonlocal output_index
+            chunks = []
+            for key in list(open_tools.keys()):
+                info = open_tools.pop(key)
+                chunks.append(
+                    sse(
+                        {
+                            "type": "response.output_item.done",
+                            "output_index": info["fc_idx"],
+                            "item": {
+                                "type": "function_call",
+                                "id": info["call_id"],
+                                "call_id": info["call_id"],
+                                "name": info["name"],
+                                "arguments": info["args_str"],
+                                "status": "completed",
+                            },
+                        }
+                    )
+                )
+                fco_idx = output_index
+                output_index += 1
+                fco_id = f"fco_{uuid.uuid4().hex[:12]}"
+                fco_item = {
+                    "type": "function_call_output",
+                    "id": fco_id,
+                    "call_id": info["call_id"],
+                    "output": [{"type": "input_text", "text": reason}],
+                    "status": "completed",
+                }
+                chunks.append(sse({"type": "response.output_item.added", "output_index": fco_idx, "item": fco_item}))
+                chunks.append(sse({"type": "response.output_item.done", "output_index": fco_idx, "item": fco_item}))
+            return chunks
+
+        await emit_status(t("正在连接 Antigravity...", "Connecting to Antigravity..."), done=False)
+        finished_normally = False
+
+        try:
+            async with httpx.AsyncClient(timeout=http_timeout) as client:
+                async with client.stream("POST", stream_url, json=payload, headers=headers) as resp:
+                    if resp.status_code == 404:
+                        await emit_status(t("桥接不支持流式接口，正在回退等待...", "Falling back to non-streaming /chat..."), done=False)
+                        fallback_text = await self._call_non_stream(payload)
+                        for ch in emit_text(fallback_text):
+                            yield ch
+                        for ch in close_active_message():
+                            yield ch
+                        yield sse({"type": "response.completed", "response": {"status": "completed"}})
+                        await emit_status(t("已完成", "Done"), done=True)
+                        finished_normally = True
+                        return
+
+                    if resp.status_code != 200:
+                        raw = (await resp.aread()).decode("utf-8", "replace")[:400]
+                        for ch in emit_text(f"⚠️ Bridge returned HTTP {resp.status_code}: {raw}"):
+                            yield ch
+                        for ch in close_active_message():
+                            yield ch
+                        yield sse({"type": "response.completed", "response": {"status": "completed"}})
+                        await emit_status(t("调用失败", "Request failed"), done=True)
+                        finished_normally = True
+                        return
+
+                    async for raw_line in resp.aiter_lines():
+                        if time.monotonic() - started > max_total:
+                            raise TimeoutError(f"Client timeout exceeded ({int(max_total)}s)")
+
+                        line = raw_line.strip()
+                        if not line or line.startswith(":") or not line.startswith("data:"):
+                            continue
+
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            ev = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+
+                        ev_type = ev.get("event")
+
+                        if ev_type == "bridge_status":
+                            phase = ev.get("phase")
+                            if phase == "queued":
+                                msg = (
+                                    t("正在续接上次会话（排队中）...", "Resuming session (queued)...")
+                                    if ev.get("resuming")
+                                    else t("正在排队等待空闲...", "Queued, waiting for slot...")
+                                )
+                                last_step_desc = msg
+                                await emit_status(msg, done=False)
+                            elif phase == "starting":
+                                msg = t("会话已启动，正在初始化...", "Session started, initializing...")
+                                last_step_desc = msg
+                                await emit_status(msg, done=False)
+                            continue
+
+                        if ev_type == "heartbeat":
+                            elapsed = int(ev.get("elapsed") or (time.monotonic() - started))
+                            phase = ev.get("phase")
+                            if phase == "queued":
+                                await emit_status(
+                                    t(f"排队等待其他任务结束（已等待 {elapsed}s）...", f"Queued ({elapsed}s)..."),
+                                    done=False,
+                                )
+                            elif last_step_desc:
+                                await emit_status(
+                                    t(f"{last_step_desc}（已运行 {elapsed}s）", f"{last_step_desc} ({elapsed}s)"),
+                                    done=False,
+                                )
+                            else:
+                                await emit_status(
+                                    t(f"正在思考/执行中（已运行 {elapsed}s）...", f"Working ({elapsed}s)..."),
+                                    done=False,
+                                )
+                            yield ": heartbeat\n\n"
+                            continue
+
+                        if ev_type == "init":
+                            last_step_desc = t("正在分析任务", "Analyzing task")
+                            await emit_status(t("会话已就绪，正在分析任务...", "Session ready, analyzing task..."), done=False)
+                            continue
+
+                        if ev_type == "step_update":
+                            su = ev.get("step_update") or {}
+                            step_idx = su.get("step_index")
+                            state = (su.get("state") or "").upper()
+                            step_type = su.get("step_type") or ""
+                            tool_name = su.get("tool_name") or ""
+                            tool_info = su.get("tool_info") or {}
+                            subagent_info = su.get("subagent_info") or {}
+                            text_delta = su.get("text_delta") or ""
+                            duration = su.get("duration_seconds")
+
+                            if step_type == "tool" or tool_name or tool_info:
+                                tname = tool_name or tool_info.get("name") or "tool"
+                                params = tool_info.get("parameters") or {}
+                                step_key = f"tool_{step_idx}_{tname}"
+                                if state == "DONE":
+                                    for ch in finish_tool_card(
+                                        step_key,
+                                        tname,
+                                        params,
+                                        tool_info.get("output"),
+                                        tool_info.get("error"),
+                                        duration,
+                                    ):
+                                        yield ch
+                                    labels = TOOL_LABELS_ZH if lang == "zh" else TOOL_LABELS_EN
+                                    last_step_desc = t(
+                                        f"已完成{labels.get(tname, tname)}，继续分析中",
+                                        f"Finished {tname}, continuing",
+                                    )
+                                    await emit_status(last_step_desc + "...", done=False)
+                                else:
+                                    desc = _describe_tool(tname, params, lang)
+                                    last_step_desc = desc
+                                    await emit_status(desc, done=False)
+                                    for ch in start_tool_card(step_key, tname, params):
+                                        yield ch
+
+                            elif subagent_info:
+                                subs = subagent_info.get("subagents") or []
+                                step_key = f"subagent_{step_idx}"
+                                roles = [s.get("role") or s.get("type_name") or "subagent" for s in subs if isinstance(s, dict)]
+                                params = {"subagents": roles}
+                                if state == "DONE":
+                                    for ch in finish_tool_card(
+                                        step_key,
+                                        "invoke_subagent",
+                                        params,
+                                        t(f"子代理完成：{', '.join(roles)}", f"Subagents finished: {', '.join(roles)}"),
+                                        None,
+                                        duration,
+                                    ):
+                                        yield ch
+                                else:
+                                    desc = t(f"调度子代理：{', '.join(roles)}", f"Running subagents: {', '.join(roles)}") if roles else t("调度子代理...", "Running subagent...")
+                                    last_step_desc = desc
+                                    await emit_status(desc, done=False)
+                                    for ch in start_tool_card(step_key, "invoke_subagent", params):
+                                        yield ch
+
+                            if text_delta:
+                                last_step_desc = t("正在输出回复", "Streaming response")
+                                await emit_status(t("正在生成回复...", "Streaming response..."), done=False)
+                                for ch in emit_text(str(text_delta)):
+                                    yield ch
+                            continue
+
+                        if ev_type == "bridge_done":
+                            for ch in flush_open_tools(t("（步骤已结束）", "(Step ended)")):
+                                yield ch
+                            ok = bool(ev.get("ok"))
+                            dt = float(ev.get("duration_seconds") or (time.monotonic() - started))
+                            usage = ev.get("usage") or {}
+
+                            if ok:
+                                resp_text = (ev.get("response") or "").strip()
+                                if not streamed_any_text and resp_text:
+                                    for ch in emit_text(resp_text):
+                                        yield ch
+                                elif not streamed_any_text:
+                                    for ch in emit_text(t("（agy 没有返回文本）", "(agy returned no text)")):
+                                        yield ch
+                                for ch in close_active_message():
+                                    yield ch
+                                done_resp = {"status": "completed"}
+                                if usage:
+                                    done_resp["usage"] = usage
+                                yield sse({"type": "response.completed", "response": done_resp})
+                                if tool_count > 0:
+                                    summary = t(
+                                        f"已完成（耗时 {dt:.1f}s，执行 {tool_count} 个步骤）",
+                                        f"Done ({dt:.1f}s, {tool_count} tool steps)",
+                                    )
+                                else:
+                                    summary = t(f"已完成（耗时 {dt:.1f}s）", f"Done ({dt:.1f}s)")
+                                await emit_status(summary, done=True)
+                            else:
+                                err_msg = ev.get("error") or t("agy 调用失败", "agy call failed")
+                                prefix = "⏳ " if ev.get("busy") else "⚠️ "
+                                if streamed_any_text:
+                                    prefix = "\n\n" + prefix
+                                for ch in emit_text(prefix + err_msg):
+                                    yield ch
+                                for ch in close_active_message():
+                                    yield ch
+                                yield sse({"type": "response.completed", "response": {"status": "completed"}})
+                                await emit_status(
+                                    t("队列繁忙" if ev.get("busy") else "执行未完全成功", "Busy" if ev.get("busy") else "Incomplete"),
+                                    done=True,
+                                )
+
+                            finished_normally = True
+                            break
+
+            if not finished_normally:
+                for ch in flush_open_tools(t("（连接提前结束）", "(Stream ended early)")):
+                    yield ch
+                if not streamed_any_text:
+                    for ch in emit_text(t("⚠️ 流式连接提前结束，未收到最终结果", "⚠️ Stream ended before final result")):
+                        yield ch
+                for ch in close_active_message():
+                    yield ch
+                yield sse({"type": "response.completed", "response": {"status": "completed"}})
+                await emit_status(t("连接已结束", "Stream closed"), done=True)
+
+        except asyncio.CancelledError:
+            await emit_status(t("已停止生成", "Cancelled"), done=True)
+            raise
+        except Exception as e:  # noqa: BLE001
+            for ch in flush_open_tools(t(f"（中断：{type(e).__name__}）", f"(Interrupted: {type(e).__name__})")):
+                yield ch
+            prefix = "\n\n⚠️ " if streamed_any_text else "⚠️ "
+            for ch in emit_text(f"{prefix}Bridge connection error: {type(e).__name__}: {e}"):
+                yield ch
+            for ch in close_active_message():
+                yield ch
+            yield sse({"type": "response.completed", "response": {"status": "completed"}})
+            await emit_status(t("连接异常", "Connection error"), done=True)
+        finally:
+            yield "data: [DONE]\n\n"

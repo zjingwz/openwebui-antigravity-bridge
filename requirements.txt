@@ -1,0 +1,3 @@
+# Optional: only required when using AGY_EXECUTOR=ssh-docker.
+# `local` and `docker` executors use Python standard library only.
+paramiko>=3.4.0

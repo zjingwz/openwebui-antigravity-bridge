@@ -1,0 +1,27 @@
+# Example Docker Compose running the bridge alongside Open WebUI on a private network.
+# Adjust image/volumes to match your Antigravity CLI setup.
+services:
+  agy-bridge:
+    image: python:3.12-slim
+    container_name: agy-bridge
+    restart: unless-stopped
+    working_dir: /app
+    command: ["python3", "/app/bridge/agy_webui_bridge.py", "--host", "0.0.0.0", "--port", "8771"]
+    env_file:
+      - .env
+    environment:
+      AGY_BRIDGE_HOST: "0.0.0.0"
+      AGY_BRIDGE_PORT: "8771"
+      AGY_STATE_FILE: "/data/conversations.json"
+    volumes:
+      - ./bridge:/app/bridge:ro
+      - ./data:/data
+      # For AGY_EXECUTOR=local, mount your `agy` binary, config/home, and workspace here.
+      # For AGY_EXECUTOR=docker, mount docker CLI + /var/run/docker.sock (or use ssh-docker).
+    networks:
+      - openwebui-internal
+    # Intentionally NOT publishing port 8771 to the host/public network.
+
+networks:
+  openwebui-internal:
+    driver: bridge

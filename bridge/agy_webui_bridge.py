@@ -38,7 +38,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 BUSY_EXIT_CODE = 75
 TIMEOUT_EXIT_CODE = 124
 TRANSPORT_EXIT_CODE = 255
@@ -84,7 +84,8 @@ class Config:
         self.models = _env_list("AGY_MODELS", ("gemini-4-hydrogen", "gemini-4-neon"))
         self.default_model = os.getenv("AGY_DEFAULT_MODEL", self.models[0]).strip()
         self.permission_flag = os.getenv("AGY_PERMISSION_FLAG", "--dangerously-skip-permissions").strip()
-        self.print_timeout = _env_int("AGY_PRINT_TIMEOUT", 1200, 0, 7200)
+        self.print_timeout = _env_int("AGY_PRINT_TIMEOUT", 0, 0, 86400)
+        self.idle_timeout = _env_int("AGY_IDLE_TIMEOUT", 1800, 0, 86400)
         self.max_prompt_chars = _env_int("AGY_MAX_PROMPT_CHARS", 100_000, 1000, 1_000_000)
 
         # Concurrency & queuing (default 1 = single-flight)
@@ -455,7 +456,7 @@ def _run_subprocess_stream(cfg: Config, parser: _StreamParser, prompt: str, mode
     cwd = cfg.workdir if (cfg.executor == "local" and cfg.workdir and os.path.isdir(cfg.workdir)) else None
 
     parser.mark_started()
-    transport_timeout = float((cfg.print_timeout or 3600) + 120)
+    idle_timeout = float(cfg.idle_timeout)
 
     proc = subprocess.Popen(
         cmd,
@@ -469,20 +470,22 @@ def _run_subprocess_stream(cfg: Config, parser: _StreamParser, prompt: str, mode
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     buf = ""
     last_emit = time.time()
+    last_activity = time.time()
     rc = None
 
     try:
         while True:
             now = time.time()
-            if now - parser.started > transport_timeout:
+            if idle_timeout > 0 and (now - last_activity > idle_timeout):
                 rc = TIMEOUT_EXIT_CODE
-                parser.diag.append(f"EXECUTOR_TIMEOUT: {int(transport_timeout)}s")
+                parser.diag.append(f"EXECUTOR_IDLE_TIMEOUT: {int(idle_timeout)}s without output")
                 break
 
             rlist, _, _ = select.select([fd], [], [], 1.0)
             if rlist:
                 chunk = os.read(fd, 4096)
                 if chunk:
+                    last_activity = time.time()
                     buf += decoder.decode(chunk, final=False)
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)
@@ -546,7 +549,7 @@ def _run_ssh_docker_stream(cfg: Config, parser: _StreamParser, prompt: str, mode
         raise RuntimeError("AGY_SSH_HOST and AGY_SSH_USER must be set for ssh-docker executor")
 
     cmd = build_ssh_docker_shell(cfg, prompt, model, conv_id, emit_lock_marker=True)
-    transport_timeout = float(cfg.lock_wait + (cfg.print_timeout or 3600) + 120)
+    idle_timeout = float(cfg.idle_timeout)
 
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -576,12 +579,13 @@ def _run_ssh_docker_stream(cfg: Config, parser: _StreamParser, prompt: str, mode
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         buf = ""
         last_emit = time.time()
+        last_activity = time.time()
 
         while True:
             now = time.time()
-            if now - parser.started > transport_timeout:
+            if idle_timeout > 0 and (now - last_activity > idle_timeout):
                 rc = TIMEOUT_EXIT_CODE
-                parser.diag.append(f"SSH_TIMEOUT: {int(transport_timeout)}s")
+                parser.diag.append(f"SSH_IDLE_TIMEOUT: {int(idle_timeout)}s without output")
                 break
 
             rlist, _, _ = select.select([chan], [], [], 1.0)
@@ -590,6 +594,7 @@ def _run_ssh_docker_stream(cfg: Config, parser: _StreamParser, prompt: str, mode
                 chunk = chan.recv(4096)
                 if chunk:
                     got_data = True
+                    last_activity = time.time()
                     buf += decoder.decode(chunk, final=False)
                     while "\n" in buf:
                         line, buf = buf.split("\n", 1)

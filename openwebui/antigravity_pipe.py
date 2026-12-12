@@ -2,7 +2,7 @@
 title: Antigravity CLI (Streaming)
 id: antigravity_cli_pipe
 description: Async streaming Open WebUI Pipe for Antigravity CLI (`agy`) with real-time token streaming, collapsible native tool workflow cards, live status updates, and zero UI event-loop blocking.
-version: 2.2.0
+version: 2.3.0
 license: MIT
 """
 
@@ -312,8 +312,8 @@ class Pipe:
             description="Comma-separated list of Antigravity CLI model IDs to expose",
         )
         timeout: int = Field(
-            default=1380,
-            description="Total per-turn timeout in seconds (default 23 minutes)",
+            default=0,
+            description="Inactivity timeout in seconds (0 = unlimited while workflow is actively streaming)",
         )
         show_workflow: bool = Field(
             default=True,
@@ -486,7 +486,8 @@ class Pipe:
 
     async def _call_non_stream(self, payload: dict) -> str:
         url = self.valves.base_url.rstrip("/") + "/chat"
-        timeout = httpx.Timeout(connect=15.0, read=float(self.valves.timeout), write=30.0, pool=15.0)
+        read_to = float(self.valves.timeout) if self.valves.timeout > 0 else 7200.0
+        timeout = httpx.Timeout(connect=15.0, read=read_to, write=30.0, pool=15.0)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 r = await client.post(url, json=payload, headers=self._headers())
@@ -749,9 +750,11 @@ class Pipe:
                         finished_normally = True
                         return
 
+                    last_activity = time.monotonic()
                     async for raw_line in resp.aiter_lines():
-                        if time.monotonic() - started > max_total:
-                            raise TimeoutError(f"Client timeout exceeded ({int(max_total)}s)")
+                        if max_total > 0 and (time.monotonic() - last_activity > max_total):
+                            raise TimeoutError(f"Idle timeout exceeded ({int(max_total)}s)")
+                        last_activity = time.monotonic()
 
                         line = raw_line.strip()
                         if not line or line.startswith(":") or not line.startswith("data:"):

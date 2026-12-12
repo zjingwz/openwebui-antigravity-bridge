@@ -113,7 +113,8 @@ curl -s http://127.0.0.1:8771/health
 | `AGY_DOCKER_CONTAINER` | `agy-agent` | Target container name (`docker` / `ssh-docker` modes) |
 | `AGY_MODELS` | `gemini-4-hydrogen,gemini-4-neon` | Allowed model IDs |
 | `AGY_DEFAULT_MODEL` | First item in `AGY_MODELS` | Default model if omitted |
-| `AGY_PRINT_TIMEOUT` | `1200` | `--print-timeout` in seconds (`0` disables timeout) |
+| `AGY_PRINT_TIMEOUT` | `0` | `--print-timeout` in seconds (`0` = wait until workflow completes) |
+| `AGY_IDLE_TIMEOUT` | `1800` | Inactivity timeout in seconds when no output is received (`0` disables) |
 | `AGY_PERMISSION_FLAG` | `--dangerously-skip-permissions` | Permission flag passed to `agy -p` (e.g. `--mode accept-edits`) |
 | `AGY_MAX_CONCURRENCY` | `1` | Max simultaneous `agy` runs (`1` = single-flight; see note below) |
 | `AGY_LOCK_WAIT` | `120` | Max seconds a queued request waits for a free slot |

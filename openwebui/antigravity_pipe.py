@@ -2,7 +2,7 @@
 title: Antigravity CLI (Streaming)
 id: antigravity_cli_pipe
 description: Async streaming Open WebUI Pipe for Antigravity CLI (`agy`) with real-time token streaming, collapsible native tool workflow cards, live status updates, and zero UI event-loop blocking.
-version: 2.0.0
+version: 2.2.0
 license: MIT
 """
 
@@ -165,6 +165,138 @@ def _format_tool_output(tool_name: str, params: dict, output, error_obj, duratio
     return "\n".join(parts)
 
 
+USAGE_COMMANDS = {"/usage", "/quota", "/额度", "查看额度", "额度"}
+
+
+def _format_reset_time(iso_str: str, lang: str = "zh") -> str:
+    if not iso_str:
+        return "—"
+    try:
+        from datetime import datetime, timedelta, timezone
+
+        s = iso_str.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        tz8 = timezone(timedelta(hours=8))
+        local_dt = dt.astimezone(tz8) if lang == "zh" else dt.astimezone(timezone.utc)
+        now = datetime.now(local_dt.tzinfo)
+        diff = int((local_dt - now).total_seconds())
+        if diff <= 0:
+            rel = "即将刷新" if lang == "zh" else "soon"
+        elif diff < 3600:
+            mins = max(1, diff // 60)
+            rel = f"{mins} 分钟后" if lang == "zh" else f"in {mins}m"
+        elif diff < 86400:
+            h, m = divmod(diff // 60, 60)
+            rel = f"{h} 小时 {m} 分钟后" if lang == "zh" else f"in {h}h {m}m"
+        else:
+            d, rem = divmod(diff // 60, 1440)
+            h = rem // 60
+            rel = f"{d} 天 {h} 小时后" if lang == "zh" else f"in {d}d {h}h"
+        tz_label = "CST" if lang == "zh" else "UTC"
+        return f"{local_dt.strftime('%m-%d %H:%M')} {tz_label} ({rel})"
+    except Exception:
+        return iso_str
+
+
+def _progress_bar(frac: float, width: int = 10) -> str:
+    frac = max(0.0, min(1.0, float(frac)))
+    filled = round(frac * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def _fmt_tokens(n: int) -> str:
+    n = int(n or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def _extract_quota_summary(usage_data: dict, model: str = "") -> str:
+    if not isinstance(usage_data, dict) or not usage_data.get("ok"):
+        return ""
+    groups = usage_data.get("groups") or []
+    if not groups:
+        return ""
+    target = None
+    m_low = (model or "").lower()
+    for g in groups:
+        gname = (g.get("name") or "").lower()
+        if ("gemini" in m_low or not m_low) and "gemini" in gname:
+            target = g
+            break
+    if target is None:
+        target = groups[0]
+    pct_5h = None
+    pct_wk = None
+    for b in target.get("buckets") or []:
+        win = b.get("window")
+        frac = b.get("remaining_fraction")
+        if frac is None:
+            continue
+        pct = round(float(frac) * 100)
+        if win == "5h":
+            pct_5h = f"{pct}%"
+        elif win == "weekly":
+            pct_wk = f"{pct}%"
+    parts = []
+    if pct_5h is not None:
+        parts.append(f"5h: {pct_5h}")
+    if pct_wk is not None:
+        parts.append(f"Weekly: {pct_wk}")
+    return " · ".join(parts)
+
+
+def _format_usage_markdown(data: dict, lang: str = "zh") -> str:
+    if not data.get("ok"):
+        prefix = "⚠️ 查询额度失败：" if lang == "zh" else "⚠️ Failed to query usage: "
+        return prefix + str(data.get("error") or ("未知错误" if lang == "zh" else "Unknown error"))
+    groups = data.get("groups") or []
+    if not groups:
+        raw = (data.get("response") or "").strip()
+        return f"```\n{raw}\n```" if raw else ("（未返回额度信息）" if lang == "zh" else "(No usage data returned)")
+
+    lines = ["### 📊 Antigravity 账号额度" if lang == "zh" else "### 📊 Antigravity Account Quota"]
+    for grp in groups:
+        if not isinstance(grp, dict):
+            continue
+        lines.append(f"\n**{grp.get('name') or 'Unknown'}**")
+        if lang == "zh":
+            lines.append("| 窗口 | 剩余额度 | 进度条 | 重置时间 |")
+        else:
+            lines.append("| Window | Remaining | Bar | Resets |")
+        lines.append("| --- | ---: | --- | --- |")
+        for b in grp.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            win = b.get("window") or b.get("name") or ""
+            if lang == "zh":
+                win_label = {"5h": "5 小时额度", "weekly": "周额度"}.get(win, b.get("name") or win)
+            else:
+                win_label = {"5h": "5-Hour Limit", "weekly": "Weekly Limit"}.get(win, b.get("name") or win)
+            frac = b.get("remaining_fraction")
+            if frac is None:
+                pct_str, bar = "—", "—"
+            else:
+                pct_str = f"{float(frac) * 100.0:.1f}%"
+                bar = f"`{_progress_bar(frac)}`"
+            reset = _format_reset_time(b.get("reset_time") or "", lang)
+            lines.append(f"| {win_label} | {pct_str} | {bar} | {reset} |")
+
+    dt = data.get("duration_seconds")
+    if dt is not None:
+        note = (
+            f"\n> 查询耗时 {dt:.1f}s（输入 `/usage` 或 `/额度` 可随时刷新，不占用对话队列）"
+            if lang == "zh"
+            else f"\n> Queried in {dt:.1f}s (send `/usage` or `/quota` anytime; bypasses agent queue)"
+        )
+        lines.append(note)
+    return "\n".join(lines)
+
+
 class Pipe:
     class Valves(BaseModel):
         base_url: str = Field(
@@ -186,6 +318,10 @@ class Pipe:
         show_workflow: bool = Field(
             default=True,
             description="Show collapsible native tool-call workflow cards in chat",
+        )
+        show_quota_in_status: bool = Field(
+            default=True,
+            description="Show conversation context tokens and 5h/weekly quota in the final status bar",
         )
         ui_language: str = Field(
             default="zh",
@@ -263,6 +399,18 @@ class Pipe:
         if not text.strip():
             return "（没有收到用户消息）" if self.valves.ui_language == "zh" else "(Empty user message)"
 
+        if text.strip().lower() in USAGE_COMMANDS:
+            if not body.get("stream", False):
+                return await self._fetch_usage_markdown()
+            return StreamingResponse(
+                self._stream_usage(__event_emitter__),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache, no-transform",
+                    "X-Accel-Buffering": "no",
+                },
+            )
+
         model = self._resolve_model(str(body.get("model") or ""))
         payload = {"prompt": text, "model": model, "chat_id": chat_id}
 
@@ -277,6 +425,64 @@ class Pipe:
                 "X-Accel-Buffering": "no",
             },
         )
+
+    async def _fetch_usage_json(self, timeout_sec: float = 10.0) -> dict:
+        url = self.valves.base_url.rstrip("/") + "/usage"
+        timeout = httpx.Timeout(connect=5.0, read=timeout_sec, write=5.0, pool=5.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.get(url, headers=self._headers())
+                if r.status_code != 200:
+                    return {"ok": False}
+                return r.json()
+        except Exception:  # noqa: BLE001
+            return {"ok": False}
+
+    async def _fetch_usage_markdown(self) -> str:
+        lang = "en" if (self.valves.ui_language or "").lower().startswith("en") else "zh"
+        url = self.valves.base_url.rstrip("/") + "/usage"
+        timeout = httpx.Timeout(connect=10.0, read=35.0, write=10.0, pool=10.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                r = await client.get(url, headers=self._headers())
+                if r.status_code == 404:
+                    return "⚠️ Bridge does not support `/usage` yet (requires v2.2+)."
+                data = r.json()
+        except Exception as e:  # noqa: BLE001
+            return f"⚠️ Failed to query usage: {type(e).__name__}: {e}"
+        return _format_usage_markdown(data, lang)
+
+    async def _stream_usage(self, event_emitter):
+        lang = "en" if (self.valves.ui_language or "").lower().startswith("en") else "zh"
+
+        def sse(obj: dict) -> str:
+            return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+        async def emit_status(desc: str, done: bool = False):
+            if not event_emitter:
+                return
+            try:
+                await event_emitter({"type": "status", "data": {"description": desc, "done": done, "hidden": False}})
+            except Exception:
+                pass
+
+        await emit_status("正在查询 Antigravity 额度..." if lang == "zh" else "Querying Antigravity quota...", done=False)
+        md = await self._fetch_usage_markdown()
+        msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+        yield sse({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "message", "id": msg_id, "role": "assistant", "status": "in_progress", "content": [{"type": "output_text", "text": ""}]},
+        })
+        yield sse({"type": "response.output_text.delta", "item_id": msg_id, "output_index": 0, "content_index": 0, "delta": md})
+        yield sse({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {"type": "message", "id": msg_id, "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": md}]},
+        })
+        yield sse({"type": "response.completed", "response": {"status": "completed"}})
+        await emit_status("额度查询完成" if lang == "zh" else "Quota check complete", done=True)
+        yield "data: [DONE]\n\n"
 
     async def _call_non_stream(self, payload: dict) -> str:
         url = self.valves.base_url.rstrip("/") + "/chat"
@@ -314,6 +520,7 @@ class Pipe:
         open_tools = {}
         streamed_any_text = False
         tool_count = 0
+        max_ctx_tokens = 0
         last_status = ""
         last_step_desc = ""
 
@@ -614,6 +821,15 @@ class Pipe:
                             subagent_info = su.get("subagent_info") or {}
                             text_delta = su.get("text_delta") or ""
                             duration = su.get("duration_seconds")
+                            su_usage = su.get("usage") or {}
+                            if isinstance(su_usage, dict):
+                                step_ctx = (
+                                    int(su_usage.get("input_tokens") or 0)
+                                    + int(su_usage.get("cache_read_tokens") or 0)
+                                    + int(su_usage.get("output_tokens") or 0)
+                                )
+                                if step_ctx > max_ctx_tokens:
+                                    max_ctx_tokens = step_ctx
 
                             if step_type == "tool" or tool_name or tool_info:
                                 tname = tool_name or tool_info.get("name") or "tool"
@@ -692,14 +908,27 @@ class Pipe:
                                 if usage:
                                     done_resp["usage"] = usage
                                 yield sse({"type": "response.completed", "response": done_resp})
-                                if tool_count > 0:
-                                    summary = t(
-                                        f"已完成（耗时 {dt:.1f}s，执行 {tool_count} 个步骤）",
-                                        f"Done ({dt:.1f}s, {tool_count} tool steps)",
-                                    )
+                                if self.valves.show_quota_in_status:
+                                    ctx_tokens = max_ctx_tokens
+                                    if ctx_tokens <= 0 and isinstance(usage, dict):
+                                        ctx_tokens = int(usage.get("total_tokens") or 0) + int(
+                                            usage.get("cache_read_tokens") or 0
+                                        )
+                                    quota_data = await self._fetch_usage_json(timeout_sec=8.0)
+                                    quota_str = _extract_quota_summary(quota_data, payload.get("model") or "")
+                                    status_parts = [f"Context: {_fmt_tokens(ctx_tokens)} tokens"]
+                                    if quota_str:
+                                        status_parts.append(quota_str)
+                                    await emit_status(" · ".join(status_parts), done=True)
                                 else:
-                                    summary = t(f"已完成（耗时 {dt:.1f}s）", f"Done ({dt:.1f}s)")
-                                await emit_status(summary, done=True)
+                                    if tool_count > 0:
+                                        summary = t(
+                                            f"已完成（耗时 {dt:.1f}s，执行 {tool_count} 个步骤）",
+                                            f"Done ({dt:.1f}s, {tool_count} tool steps)",
+                                        )
+                                    else:
+                                        summary = t(f"已完成（耗时 {dt:.1f}s）", f"Done ({dt:.1f}s)")
+                                    await emit_status(summary, done=True)
                             else:
                                 err_msg = ev.get("error") or t("agy 调用失败", "agy call failed")
                                 prefix = "⏳ " if ev.get("busy") else "⚠️ "

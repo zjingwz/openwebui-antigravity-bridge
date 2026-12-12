@@ -19,6 +19,26 @@ import agy_webui_bridge as bridge  # noqa: E402
 FAKE_AGY_SCRIPT = r"""#!/usr/bin/env python3
 import json, sys, time
 
+if len(sys.argv) > 1 and sys.argv[1] == "usage":
+    sys.stdout.write(json.dumps({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "weekly", "remaining_fraction": 0.25, "reset_time": "2026-12-13T11:37:14Z"},
+                            {"window": "5h", "remaining_fraction": 0.96, "reset_time": "2026-12-12T21:10:13Z"},
+                        ],
+                    }
+                ]
+            },
+        },
+    }) + "\n")
+    sys.exit(0)
+
 prompt = ""
 if "-p" in sys.argv:
     prompt = sys.argv[sys.argv.index("-p") + 1]
@@ -136,6 +156,22 @@ class BridgeIntegrationTest(unittest.TestCase):
         r2.read()
         self.assertEqual(r2.status, 401)
         conn.close()
+
+    def test_usage_endpoint(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/usage")
+        r_unauth = conn.getresponse()
+        r_unauth.read()
+        self.assertEqual(r_unauth.status, 401)
+
+        conn.request("GET", "/usage", headers={"Authorization": f"Bearer {self.token}"})
+        r = conn.getresponse()
+        body = json.loads(r.read().decode())
+        conn.close()
+        self.assertEqual(r.status, 200)
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["groups"][0]["name"], "Gemini Models")
+        self.assertEqual(len(body["groups"][0]["buckets"]), 2)
 
     def test_streaming_sse_and_conversation_persistence(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)

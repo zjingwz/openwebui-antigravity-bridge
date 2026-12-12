@@ -38,7 +38,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 BUSY_EXIT_CODE = 75
 TIMEOUT_EXIT_CODE = 124
 TRANSPORT_EXIT_CODE = 255
@@ -704,6 +704,95 @@ def stream_agy(cfg: Config, prompt: str, emit_fn, model: str = "", chat_id: str 
     return done
 
 
+def build_usage_cmd(cfg: Config) -> list[str]:
+    args = [cfg.agy_bin, "usage", "--json"]
+    if cfg.executor == "docker":
+        cmd = [cfg.docker_bin, "exec"]
+        if cfg.workdir:
+            cmd.extend(["-w", cfg.workdir])
+        if cfg.agy_home:
+            cmd.extend(["-e", f"HOME={cfg.agy_home}"])
+        cmd.append(cfg.docker_container)
+        cmd.extend(args)
+        return cmd
+    return args
+
+
+def get_usage(cfg: Config) -> dict:
+    """Query `agy usage --json` without acquiring the agent concurrency slot."""
+    started = time.time()
+    out = ""
+    rc = -1
+    try:
+        if cfg.executor in ("local", "docker"):
+            cmd = build_usage_cmd(cfg)
+            env = os.environ.copy()
+            if cfg.executor == "local" and cfg.agy_home:
+                env["HOME"] = cfg.agy_home
+            cwd = cfg.workdir if (cfg.executor == "local" and cfg.workdir and os.path.isdir(cfg.workdir)) else None
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd, env=env, timeout=30)
+            rc = proc.returncode
+            out = proc.stdout.decode("utf-8", "replace")
+        elif cfg.executor == "ssh-docker":
+            import paramiko
+
+            if not cfg.ssh_host or not cfg.ssh_user:
+                return {"ok": False, "error": "AGY_SSH_HOST and AGY_SSH_USER must be set for ssh-docker"}
+            parts = [shlex.quote(cfg.docker_bin), "exec"]
+            if cfg.workdir:
+                parts.extend(["-w", shlex.quote(cfg.workdir)])
+            if cfg.agy_home:
+                parts.extend(["-e", shlex.quote(f"HOME={cfg.agy_home}")])
+            parts.extend([shlex.quote(cfg.docker_container), shlex.quote(cfg.agy_bin), "usage", "--json"])
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            connect_kwargs = {"hostname": cfg.ssh_host, "port": cfg.ssh_port, "username": cfg.ssh_user, "timeout": 15}
+            if cfg.ssh_key:
+                connect_kwargs["key_filename"] = cfg.ssh_key
+            elif cfg.ssh_password:
+                connect_kwargs["password"] = cfg.ssh_password
+            try:
+                client.connect(**connect_kwargs)
+                _, stdout, _ = client.exec_command(" ".join(parts), timeout=30)
+                stdout.channel.set_combine_stderr(True)
+                out = stdout.read().decode("utf-8", "replace")
+                rc = stdout.channel.recv_exit_status()
+            finally:
+                client.close()
+        else:
+            return {"ok": False, "error": f"Unknown AGY_EXECUTOR: {cfg.executor!r}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"Failed to query usage: {type(exc).__name__}: {exc}"}
+
+    dt = round(time.time() - started, 2)
+    parsed = None
+    for raw in out.splitlines():
+        line = raw.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except json.JSONDecodeError:
+                pass
+
+    if not parsed:
+        return {"ok": False, "error": f"agy usage returned no valid JSON (rc={rc}): {out.strip()[:300]}", "rc": rc}
+
+    status = (parsed.get("status") or "").upper()
+    if parsed.get("error") or status not in ("", "SUCCESS"):
+        return {"ok": False, "error": (parsed.get("error") or f"agy usage status {status}").strip(), "rc": rc}
+
+    cmd_data = ((parsed.get("command") or {}).get("data")) or {}
+    return {
+        "ok": True,
+        "groups": cmd_data.get("groups") or [],
+        "description": cmd_data.get("description") or "",
+        "response": parsed.get("response") or "",
+        "duration_seconds": dt,
+    }
+
+
 def make_handler(cfg: Config, token: str, allow_no_auth: bool = False, quiet: bool = True):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"openwebui-antigravity-bridge/{VERSION}"
@@ -729,7 +818,12 @@ def make_handler(cfg: Config, token: str, allow_no_auth: bool = False, quiet: bo
             return bool(token) and bool(got) and hmac.compare_digest(got, token)
 
         def do_GET(self):
-            if self.path.split("?")[0] == "/health":
+            path = self.path.split("?")[0]
+            if path == "/usage":
+                if not self._auth_ok():
+                    return self._send_json(401, {"ok": False, "error": "unauthorized"})
+                return self._send_json(200, get_usage(cfg))
+            if path == "/health":
                 return self._send_json(
                     200,
                     {

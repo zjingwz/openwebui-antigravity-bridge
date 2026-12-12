@@ -93,7 +93,7 @@ curl -s http://127.0.0.1:8771/health
    - `api_key`: The same value as `AGY_BRIDGE_TOKEN`.
    - `models`: Comma-separated model IDs (default: `gemini-4-hydrogen,gemini-4-neon`).
    - `show_workflow`: `true` to show collapsible tool-call cards.
-   - `ui_language`: `en` or `zh` for live status messages.
+   - `ui_language`: `en` (default) or `zh` for live workflow & status messages.
 4. Select one of the Antigravity models in a new chat and send a prompt.
 
 ---

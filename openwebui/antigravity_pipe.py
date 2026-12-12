@@ -324,8 +324,8 @@ class Pipe:
             description="Show conversation context tokens and 5h/weekly quota in the final status bar",
         )
         ui_language: str = Field(
-            default="zh",
-            description="Status bar language: 'zh' or 'en'",
+            default="en",
+            description="Status bar & workflow language: 'en' or 'zh'",
         )
 
     def __init__(self):

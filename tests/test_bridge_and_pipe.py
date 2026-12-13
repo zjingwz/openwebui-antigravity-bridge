@@ -173,6 +173,34 @@ class BridgeIntegrationTest(unittest.TestCase):
         self.assertEqual(body["groups"][0]["name"], "Gemini Models")
         self.assertEqual(len(body["groups"][0]["buckets"]), 2)
 
+    def test_attachment_staging_into_prompt(self):
+        import base64
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        b64 = base64.b64encode(b"fake-png-bytes").decode("ascii")
+        payload = json.dumps(
+            {
+                "prompt": "",
+                "model": "gemini-4-hydrogen",
+                "chat_id": "chat-att-1",
+                "attachments": [{"name": "demo.png", "mime": "image/png", "data_b64": b64}],
+            }
+        )
+        conn.request(
+            "POST",
+            "/chat",
+            body=payload,
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        r = conn.getresponse()
+        body = json.loads(r.read().decode())
+        conn.close()
+        self.assertEqual(r.status, 200)
+        self.assertTrue(body["ok"])
+        staged_files = os.listdir(os.path.join(self.tmpdir.name, ".agy_uploads"))
+        self.assertEqual(len(staged_files), 1)
+        self.assertTrue(staged_files[0].endswith("_demo.png"))
+
     def test_streaming_sse_and_conversation_persistence(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         payload = json.dumps({"prompt": "hi", "model": "gemini-4-neon", "chat_id": "chat-stream-1"})

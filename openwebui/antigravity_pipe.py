@@ -2,13 +2,18 @@
 title: Antigravity CLI (Streaming)
 id: antigravity_cli_pipe
 description: Async streaming Open WebUI Pipe for Antigravity CLI (`agy`) with real-time token streaming, collapsible native tool workflow cards, live status updates, and zero UI event-loop blocking.
-version: 2.5.0
+version: 2.6.0
 license: MIT
 """
 
 import asyncio
+import base64
+import glob
+import hashlib
 import json
+import mimetypes
 import os
+import re
 import time
 import uuid
 
@@ -298,6 +303,120 @@ def _format_usage_markdown(data: dict, lang: str = "zh") -> str:
     return "\n".join(lines)
 
 
+MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
+UPLOADS_DIR = "/app/backend/data/uploads"
+
+
+def _read_openwebui_file(file_id: str, fallback_path: str = "", fallback_name: str = "") -> tuple[bytes, str, str] | None:
+    path = fallback_path if (fallback_path and os.path.isfile(fallback_path)) else ""
+    if not path and file_id:
+        matches = glob.glob(os.path.join(UPLOADS_DIR, f"{file_id}_*"))
+        if matches and os.path.isfile(matches[0]):
+            path = matches[0]
+    if not path and file_id:
+        try:
+            from open_webui.models.files import Files
+
+            fobj = Files.get_file_by_id(file_id)
+            if fobj and getattr(fobj, "path", None) and os.path.isfile(fobj.path):
+                path = fobj.path
+                if not fallback_name:
+                    fallback_name = getattr(fobj, "filename", "") or ""
+        except Exception:
+            pass
+    if not path or not os.path.isfile(path) or os.path.getsize(path) > MAX_ATTACHMENT_BYTES:
+        return None
+    with open(path, "rb") as f:
+        raw = f.read()
+    name = fallback_name or os.path.basename(path)
+    if file_id and name.startswith(file_id + "_"):
+        name = name[len(file_id) + 1 :]
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    return raw, name, mime
+
+
+def _extract_attachments(messages, files_meta) -> list[dict]:
+    attachments = []
+    seen_hashes = set()
+
+    def _add(raw: bytes, name: str, mime: str):
+        if not raw or len(raw) > MAX_ATTACHMENT_BYTES:
+            return
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest in seen_hashes:
+            return
+        seen_hashes.add(digest)
+        attachments.append(
+            {
+                "name": name or "attachment",
+                "mime": mime or "application/octet-stream",
+                "data_b64": base64.b64encode(raw).decode("ascii"),
+            }
+        )
+
+    for m in reversed(messages or []):
+        if m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, list):
+            for idx, part in enumerate(c):
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                url = ""
+                if ptype == "image_url":
+                    iu = part.get("image_url")
+                    url = iu.get("url", "") if isinstance(iu, dict) else str(iu or "")
+                elif ptype in ("file", "video_url", "audio_url"):
+                    obj = part.get(ptype) or {}
+                    url = obj.get("url", "") if isinstance(obj, dict) else str(obj or "")
+                if not url:
+                    continue
+                if url.startswith("data:") and ";base64," in url:
+                    head, b64 = url.split(";base64,", 1)
+                    mime = head[5:].strip() or "image/png"
+                    ext = mimetypes.guess_extension(mime) or ".bin"
+                    try:
+                        _add(base64.b64decode(b64, validate=False), f"image_{idx}{ext}", mime)
+                    except Exception:
+                        pass
+                else:
+                    m_fid = re.search(r"/files/([A-Za-z0-9_-]{8,64})", url)
+                    if m_fid:
+                        res = _read_openwebui_file(m_fid.group(1))
+                        if res:
+                            _add(*res)
+        break
+
+    for fitem in files_meta or []:
+        if not isinstance(fitem, dict):
+            continue
+        fobj = fitem.get("file") if isinstance(fitem.get("file"), dict) else {}
+        fid = str(fitem.get("id") or fobj.get("id") or "")
+        fpath = str(fobj.get("path") or fitem.get("path") or "")
+        fname = str(fitem.get("name") or fobj.get("filename") or "")
+        if not fid and fitem.get("url"):
+            m_fid = re.search(r"/files/([A-Za-z0-9_-]{8,64})", str(fitem.get("url")))
+            if m_fid:
+                fid = m_fid.group(1)
+        if fid or fpath:
+            res = _read_openwebui_file(fid, fpath, fname)
+            if res:
+                raw, rname, rmime = res
+                meta_mime = (fobj.get("meta") or {}).get("content_type") if isinstance(fobj.get("meta"), dict) else ""
+                _add(raw, rname, meta_mime or rmime)
+        elif isinstance(fitem.get("url"), str) and fitem["url"].startswith("data:") and ";base64," in fitem["url"]:
+            head, b64 = fitem["url"].split(";base64,", 1)
+            mime = head[5:].strip() or "application/octet-stream"
+            ext = mimetypes.guess_extension(mime) or ".bin"
+            try:
+                _add(base64.b64decode(b64, validate=False), fname or f"upload{ext}", mime)
+            except Exception:
+                pass
+
+    return attachments
+
+
 class Pipe:
     class Valves(BaseModel):
         base_url: str = Field(
@@ -381,6 +500,7 @@ class Pipe:
         __metadata__: dict = None,
         __event_emitter__=None,
         __task__=None,
+        __files__: list = None,
     ):
         body = body or {}
         meta = body.get("metadata") or {}
@@ -397,7 +517,9 @@ class Pipe:
         text = self._user_text(body.get("messages"))
         if text.lstrip().startswith("### Task:"):
             return ""
-        if not text.strip():
+        files_meta = __files__ if __files__ is not None else (meta.get("files") or [])
+        attachments = _extract_attachments(body.get("messages"), files_meta)
+        if not text.strip() and not attachments:
             return "（没有收到用户消息）" if self.valves.ui_language == "zh" else "(Empty user message)"
 
         if text.strip().lower() in USAGE_COMMANDS:
@@ -426,7 +548,7 @@ class Pipe:
             text = "/" + stripped[5:].strip()
 
         model = self._resolve_model(str(body.get("model") or ""))
-        payload = {"prompt": text, "model": model, "chat_id": chat_id}
+        payload = {"prompt": text, "model": model, "chat_id": chat_id, "attachments": attachments}
 
         if not body.get("stream", False):
             return await self._call_non_stream(payload)

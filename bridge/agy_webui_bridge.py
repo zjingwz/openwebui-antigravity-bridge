@@ -38,7 +38,8 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
+MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 BUSY_EXIT_CODE = 75
 TIMEOUT_EXIT_CODE = 124
 TRANSPORT_EXIT_CODE = 255
@@ -87,6 +88,9 @@ class Config:
         self.print_timeout = _env_int("AGY_PRINT_TIMEOUT", 0, 0, 86400)
         self.idle_timeout = _env_int("AGY_IDLE_TIMEOUT", 1800, 0, 86400)
         self.max_prompt_chars = _env_int("AGY_MAX_PROMPT_CHARS", 100_000, 1000, 1_000_000)
+        self.upload_dir = os.getenv("AGY_UPLOAD_DIR", "").strip()
+        self.container_upload_dir = os.getenv("AGY_CONTAINER_UPLOAD_DIR", "").strip()
+        self.ssh_upload_dir = os.getenv("AGY_SSH_UPLOAD_DIR", "").strip()
 
         # Concurrency & queuing (default 1 = single-flight)
         self.max_concurrency = _env_int("AGY_MAX_CONCURRENCY", 1, 1, 16)
@@ -236,6 +240,101 @@ def build_ssh_docker_shell(cfg: Config, prompt: str, model: str, conv_id: str, e
             "exit $?"
         )
     return f"P=$(echo {b64} | base64 -d); export P; {inner}; exit $?"
+
+
+def _safe_filename(name: str, idx: int) -> str:
+    base = os.path.basename(str(name or f"file_{idx}")).strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
+    return (cleaned or f"file_{idx}")[:80]
+
+
+def _stage_attachments(cfg: Config, attachments: list) -> tuple[list[dict], str | None]:
+    """Write uploaded attachments to disk/SFTP and return container/local paths for `agy`."""
+    if not attachments:
+        return [], None
+
+    decoded = []
+    for idx, att in enumerate(attachments):
+        if not isinstance(att, dict):
+            continue
+        b64 = att.get("data_b64") or ""
+        if not b64:
+            continue
+        try:
+            raw = base64.b64decode(b64, validate=False)
+        except Exception as exc:  # noqa: BLE001
+            return [], f"Invalid attachment base64: {exc}"
+        if len(raw) > MAX_ATTACHMENT_BYTES:
+            return [], f"Attachment exceeds {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB limit"
+        decoded.append((raw, _safe_filename(att.get("name") or "", idx), str(att.get("mime") or "")))
+
+    if not decoded:
+        return [], None
+
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    staged = []
+
+    if cfg.executor == "ssh-docker":
+        import io
+        import paramiko
+
+        sftp_dir = cfg.ssh_upload_dir or "docker/agy-agent/inbox/webui"
+        c_dir = cfg.container_upload_dir or "/inbox/webui"
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        connect_kwargs = {"hostname": cfg.ssh_host, "port": cfg.ssh_port, "username": cfg.ssh_user, "timeout": 15}
+        if cfg.ssh_key:
+            connect_kwargs["key_filename"] = cfg.ssh_key
+        elif cfg.ssh_password:
+            connect_kwargs["password"] = cfg.ssh_password
+        sftp = None
+        try:
+            client.connect(**connect_kwargs)
+            sftp = client.open_sftp()
+            try:
+                sftp.stat(sftp_dir)
+            except OSError:
+                sftp.mkdir(sftp_dir)
+            for raw, safe_name, mime in decoded:
+                fname = f"{ts}_{uuid.uuid4().hex[:6]}_{safe_name}"
+                sftp.putfo(io.BytesIO(raw), f"{sftp_dir}/{fname}")
+                staged.append({"path": f"{c_dir.rstrip('/')}/{fname}", "mime": mime, "size": len(raw)})
+        except Exception as exc:  # noqa: BLE001
+            return [], f"Failed to stage attachment via SFTP: {type(exc).__name__}: {exc}"
+        finally:
+            try:
+                if sftp is not None:
+                    sftp.close()
+            except Exception:
+                pass
+            try:
+                client.close()
+            except Exception:
+                pass
+        return staged, None
+
+    host_dir = cfg.upload_dir or os.path.join(cfg.workdir or "/tmp", ".agy_uploads")
+    c_dir = cfg.container_upload_dir or host_dir
+    os.makedirs(host_dir, exist_ok=True)
+    for raw, safe_name, mime in decoded:
+        fname = f"{ts}_{uuid.uuid4().hex[:6]}_{safe_name}"
+        with open(os.path.join(host_dir, fname), "wb") as f:
+            f.write(raw)
+        staged.append({"path": f"{c_dir.rstrip('/')}/{fname}", "mime": mime, "size": len(raw)})
+    return staged, None
+
+
+def _inject_attachments(prompt: str, staged: list[dict]) -> str:
+    if not staged:
+        return prompt
+    lines = ["[Attached media/files from Open WebUI — inspect them using `read_file`:"]
+    for item in staged:
+        sz_kb = max(1, item["size"] // 1024)
+        meta = f"{item['mime']}, {sz_kb} KB" if item.get("mime") else f"{sz_kb} KB"
+        lines.append(f"- {item['path']} ({meta})")
+    lines.append("]")
+    body = (prompt or "").strip() or "Please inspect the attached file(s)."
+    return "\n".join(lines) + "\n\n" + body
 
 
 def _validate_request(cfg: Config, prompt: str, model: str, chat_id: str, conv_id: str):
@@ -641,10 +740,25 @@ def _run_ssh_docker_stream(cfg: Config, parser: _StreamParser, prompt: str, mode
             pass
 
 
-def stream_agy(cfg: Config, prompt: str, emit_fn, model: str = "", chat_id: str = "", conv_id: str = "") -> dict:
+def stream_agy(
+    cfg: Config,
+    prompt: str,
+    emit_fn,
+    model: str = "",
+    chat_id: str = "",
+    conv_id: str = "",
+    attachments: list | None = None,
+) -> dict:
     """Execute one agy turn and push real-time event dicts to emit_fn. Returns the final bridge_done dict."""
     started = time.time()
     model = model or cfg.default_model
+    if attachments:
+        staged, att_err = _stage_attachments(cfg, attachments)
+        if att_err:
+            done = {"event": "bridge_done", "ok": False, "error": att_err, "duration_seconds": 0.0}
+            emit_fn(done)
+            return done
+        prompt = _inject_attachments(prompt, staged)
     conv_id, err = _validate_request(cfg, prompt, model, chat_id, conv_id)
     if err:
         done = {"event": "bridge_done", "ok": False, "error": err, "duration_seconds": 0.0}
@@ -855,7 +969,7 @@ def make_handler(cfg: Config, token: str, allow_no_auth: bool = False, quiet: bo
                 return self._send_json(200, {"ok": True, "deleted": deleted, "chat_id": chat_id})
             self._send_json(404, {"ok": False, "error": "not found"})
 
-        def _handle_stream(self, prompt: str, model: str, chat_id: str, conv_id: str):
+        def _handle_stream(self, prompt: str, model: str, chat_id: str, conv_id: str, attachments: list | None = None):
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except Exception:
@@ -873,7 +987,7 @@ def make_handler(cfg: Config, token: str, allow_no_auth: bool = False, quiet: bo
                 self.wfile.write(chunk)
                 self.wfile.flush()
 
-            stream_agy(cfg, prompt, emit, model=model, chat_id=chat_id, conv_id=conv_id)
+            stream_agy(cfg, prompt, emit, model=model, chat_id=chat_id, conv_id=conv_id, attachments=attachments)
             try:
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
@@ -896,6 +1010,7 @@ def make_handler(cfg: Config, token: str, allow_no_auth: bool = False, quiet: bo
             model = body.get("model") or cfg.default_model
             chat_id = str(body.get("chat_id") or "")
             conv_id = str(body.get("conversation_id") or "")
+            attachments = body.get("attachments") or []
             want_stream = path == "/chat/stream" or bool(body.get("stream"))
             if isinstance(prompt, list):
                 prompt = "".join(p.get("text", "") for p in prompt if isinstance(p, dict))
@@ -903,9 +1018,17 @@ def make_handler(cfg: Config, token: str, allow_no_auth: bool = False, quiet: bo
                 chat_id = f"anon-{uuid.uuid4().hex[:8]}"
 
             if want_stream:
-                return self._handle_stream(prompt, model, chat_id, conv_id)
+                return self._handle_stream(prompt, model, chat_id, conv_id, attachments=attachments)
 
-            done = stream_agy(cfg, prompt, lambda _ev: None, model=model, chat_id=chat_id, conv_id=conv_id)
+            done = stream_agy(
+                cfg,
+                prompt,
+                lambda _ev: None,
+                model=model,
+                chat_id=chat_id,
+                conv_id=conv_id,
+                attachments=attachments,
+            )
             resp = {k: v for k, v in done.items() if k != "event"}
             self._send_json(200, resp)
 

@@ -2,7 +2,7 @@
 title: Antigravity CLI (Streaming)
 id: antigravity_cli_pipe
 description: Async streaming Open WebUI Pipe for Antigravity CLI (`agy`) with real-time token streaming, collapsible native tool workflow cards, live status updates, and zero UI event-loop blocking.
-version: 2.4.0
+version: 2.5.0
 license: MIT
 """
 
@@ -412,9 +412,18 @@ class Pipe:
                 },
             )
 
-        if text.strip().lower() in COMPACT_COMMANDS:
-            # Open WebUI's browser frontend intercepts bare `/compact`; aliases forward `/compact` to `agy`.
+        stripped = text.strip()
+        low = stripped.lower()
+        if low in COMPACT_COMMANDS:
             text = "/compact"
+        elif stripped.startswith("//") and len(stripped) > 2 and not stripped.startswith("///"):
+            # Universal passthrough: `//<cmd>` -> `/<cmd>` bypasses Open WebUI's frontend slash interception.
+            text = stripped[1:]
+        elif low.startswith("/agy ") and len(stripped) > 5:
+            arg = stripped[5:].strip()
+            text = arg if arg.startswith("/") else "/" + arg
+        elif low.startswith("/agy-") and len(stripped) > 5:
+            text = "/" + stripped[5:].strip()
 
         model = self._resolve_model(str(body.get("model") or ""))
         payload = {"prompt": text, "model": model, "chat_id": chat_id}
@@ -904,11 +913,21 @@ class Pipe:
 
                             if ok:
                                 resp_text = (ev.get("response") or "").strip()
-                                if not streamed_any_text and payload.get("prompt") == "/compact":
+                                p_cmd = (payload.get("prompt") or "").strip()
+                                if not streamed_any_text and p_cmd == "/compact":
                                     for ch in emit_text(
                                         t(
                                             "✅ 已执行 `/compact`：agy 会话上下文已压缩（已生成 Checkpoint 摘要）。",
                                             "✅ Executed `/compact`: Antigravity conversation context compacted (checkpoint created).",
+                                        )
+                                    ):
+                                        yield ch
+                                elif not streamed_any_text and not resp_text and p_cmd.startswith("/"):
+                                    cmd_name = p_cmd.split()[0]
+                                    for ch in emit_text(
+                                        t(
+                                            f"✅ 已向 agy 发送并执行 `{cmd_name}`（无额外文本输出）。",
+                                            f"✅ Executed `{cmd_name}` on Antigravity (no text output).",
                                         )
                                     ):
                                         yield ch

@@ -96,6 +96,11 @@ curl -s http://127.0.0.1:8771/health
    - `ui_language`: `en` (default) or `zh` for live workflow & status messages.
 4. Select one of the Antigravity models in a new chat and send a prompt.
 
+### Slash Commands & Quota Check
+
+- `/usage` or `/quota` — Query 5-hour & weekly quota without entering the agent queue.
+- **Universal `agy` slash-command passthrough (`//<cmd>` or `/agy <cmd>`)** — Open WebUI's browser frontend intercepts a few built-in slash commands (such as `/compact`, `/status`, `/fork`). Prefix any `agy` slash command with `//` (e.g., `//compact`, `//status`, `//fork`) or `/agy ` (e.g., `/agy compact`) to bypass Open WebUI's frontend and forward `/<cmd>` directly to `agy`. Commands not intercepted by Open WebUI (e.g., `/plan`, `/grill-me`, custom skills) work directly with a single `/`.
+
 ---
 
 ## Configuration Reference

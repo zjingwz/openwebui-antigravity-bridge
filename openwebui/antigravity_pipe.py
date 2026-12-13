@@ -2,7 +2,7 @@
 title: Antigravity CLI (Streaming)
 id: antigravity_cli_pipe
 description: Async streaming Open WebUI Pipe for Antigravity CLI (`agy`) with real-time token streaming, collapsible native tool workflow cards, live status updates, and zero UI event-loop blocking.
-version: 2.3.0
+version: 2.4.0
 license: MIT
 """
 
@@ -166,6 +166,7 @@ def _format_tool_output(tool_name: str, params: dict, output, error_obj, duratio
 
 
 USAGE_COMMANDS = {"/usage", "/quota", "/额度", "查看额度", "额度"}
+COMPACT_COMMANDS = {"//compact", "/agy-compact", "/agy compact", "/压缩"}
 
 
 def _format_reset_time(iso_str: str, lang: str = "zh") -> str:
@@ -410,6 +411,10 @@ class Pipe:
                     "X-Accel-Buffering": "no",
                 },
             )
+
+        if text.strip().lower() in COMPACT_COMMANDS:
+            # Open WebUI's browser frontend intercepts bare `/compact`; aliases forward `/compact` to `agy`.
+            text = "/compact"
 
         model = self._resolve_model(str(body.get("model") or ""))
         payload = {"prompt": text, "model": model, "chat_id": chat_id}
@@ -899,7 +904,15 @@ class Pipe:
 
                             if ok:
                                 resp_text = (ev.get("response") or "").strip()
-                                if not streamed_any_text and resp_text:
+                                if not streamed_any_text and payload.get("prompt") == "/compact":
+                                    for ch in emit_text(
+                                        t(
+                                            "✅ 已执行 `/compact`：agy 会话上下文已压缩（已生成 Checkpoint 摘要）。",
+                                            "✅ Executed `/compact`: Antigravity conversation context compacted (checkpoint created).",
+                                        )
+                                    ):
+                                        yield ch
+                                elif not streamed_any_text and resp_text:
                                     for ch in emit_text(resp_text):
                                         yield ch
                                 elif not streamed_any_text:

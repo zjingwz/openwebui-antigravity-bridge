@@ -96,6 +96,7 @@ class Config:
         self.max_concurrency = _env_int("AGY_MAX_CONCURRENCY", 1, 1, 16)
         self.lock_wait = _env_int("AGY_LOCK_WAIT", 120, 0, 3600)
         self.heartbeat_interval = float(_env_int("AGY_HEARTBEAT_INTERVAL", 5, 1, 60))
+        self.usage_cache_ttl = _env_int("AGY_USAGE_CACHE_TTL", 60, 0, 3600)
 
         # Auth & persistence
         self.token = os.getenv("AGY_BRIDGE_TOKEN", "").strip()
@@ -105,6 +106,9 @@ class Config:
 
         self.semaphore = threading.BoundedSemaphore(self.max_concurrency)
         self.state_lock = threading.Lock()
+        self.usage_lock = threading.Lock()
+        self.usage_cache: dict | None = None
+        self.usage_cache_ts: float = 0.0
 
     def resolve_token(self, cli_token: str = "") -> str:
         if cli_token:
@@ -837,8 +841,8 @@ def build_usage_cmd(cfg: Config) -> list[str]:
     return args
 
 
-def get_usage(cfg: Config) -> dict:
-    """Query `agy usage --json` without acquiring the agent concurrency slot."""
+def _query_usage_live(cfg: Config) -> dict:
+    """Run `agy usage --json` without acquiring the agent concurrency slot."""
     started = time.time()
     out = ""
     rc = -1
@@ -912,6 +916,35 @@ def get_usage(cfg: Config) -> dict:
     }
 
 
+def get_usage(cfg: Config, force_refresh: bool = False) -> dict:
+    """Return quota info with short TTL caching and stale fallback on transient errors."""
+    with cfg.usage_lock:
+        now = time.time()
+        if (
+            not force_refresh
+            and cfg.usage_cache_ttl > 0
+            and cfg.usage_cache is not None
+            and (now - cfg.usage_cache_ts) < cfg.usage_cache_ttl
+        ):
+            cached = dict(cfg.usage_cache)
+            cached["cached"] = True
+            return cached
+
+        res = _query_usage_live(cfg)
+        if res.get("ok"):
+            cfg.usage_cache = dict(res)
+            cfg.usage_cache_ts = time.time()
+            res["cached"] = False
+            return res
+
+        if not force_refresh and cfg.usage_cache is not None:
+            stale = dict(cfg.usage_cache)
+            stale["cached"] = True
+            stale["stale"] = True
+            return stale
+        return res
+
+
 def make_handler(cfg: Config, token: str, allow_no_auth: bool = False, quiet: bool = True):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"openwebui-antigravity-bridge/{VERSION}"
@@ -937,11 +970,13 @@ def make_handler(cfg: Config, token: str, allow_no_auth: bool = False, quiet: bo
             return bool(token) and bool(got) and hmac.compare_digest(got, token)
 
         def do_GET(self):
-            path = self.path.split("?")[0]
+            path, _, query = self.path.partition("?")
             if path == "/usage":
                 if not self._auth_ok():
                     return self._send_json(401, {"ok": False, "error": "unauthorized"})
-                return self._send_json(200, get_usage(cfg))
+                q_low = query.lower()
+                force_refresh = "refresh=1" in q_low or "refresh=true" in q_low
+                return self._send_json(200, get_usage(cfg, force_refresh=force_refresh))
             if path == "/health":
                 return self._send_json(
                     200,

@@ -562,7 +562,7 @@ class Pipe:
             },
         )
 
-    async def _fetch_usage_json(self, timeout_sec: float = 10.0) -> dict:
+    async def _fetch_usage_json(self, timeout_sec: float = 25.0) -> dict:
         url = self.valves.base_url.rstrip("/") + "/usage"
         timeout = httpx.Timeout(connect=5.0, read=timeout_sec, write=5.0, pool=5.0)
         try:
@@ -576,7 +576,7 @@ class Pipe:
 
     async def _fetch_usage_markdown(self) -> str:
         lang = "en" if (self.valves.ui_language or "").lower().startswith("en") else "zh"
-        url = self.valves.base_url.rstrip("/") + "/usage"
+        url = self.valves.base_url.rstrip("/") + "/usage?refresh=1"
         timeout = httpx.Timeout(connect=10.0, read=35.0, write=10.0, pool=10.0)
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
@@ -1071,7 +1071,7 @@ class Pipe:
                                         ctx_tokens = int(usage.get("total_tokens") or 0) + int(
                                             usage.get("cache_read_tokens") or 0
                                         )
-                                    quota_data = await self._fetch_usage_json(timeout_sec=8.0)
+                                    quota_data = await self._fetch_usage_json(timeout_sec=25.0)
                                     quota_str = _extract_quota_summary(quota_data, payload.get("model") or "")
                                     status_parts = [f"Context: {_fmt_tokens(ctx_tokens)} tokens"]
                                     if quota_str:
